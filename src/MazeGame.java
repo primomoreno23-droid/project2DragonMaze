@@ -202,9 +202,7 @@ public class MazeGame extends JFrame {
             won = false;
             currentFile = file;
 
-            scale = 0.5;
-            centerOnPlayer();
-            updateStatus();
+            fitToWindow();          // zoom out so the whole maze is visible (also updates the status bar)
             requestFocusInWindow();
         }
 
