@@ -1519,5 +1519,5 @@ public class CreativeMazeGenerator implements MazeGenerator {
             boolean ground = y > 0.92 && y < 1.0 && Math.abs(x) < aspect;
             return ground && zone(x, y) == OUTSIDE ? 0.3 : 0;
         }
-    }
+    } //jsdhwecoiwejofinrc
 }
