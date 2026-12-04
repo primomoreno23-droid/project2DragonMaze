@@ -5,95 +5,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Random;
 
-/**
- * "Silhouette Labyrinth" maze generator.
- *
- * The player picks an object (Easter Egg, Pumpkin, Christmas Tree, Augustana Quad
- * or Dragon). The maze is generated so that when you zoom out, the walls draw that
- * object, and the treasure sits at the object's focal point.
- *
- * @author YOU
- *
- * A.I. USAGE (draft: edit so it matches exactly what you did):
- *   - Human-designed: the concept and design document: the player chooses an
- *     object, the maze draws that object when zoomed out, a double-walled outline
- *     cycle, portals used as visual markers, trees used both as burnable gates and
- *     decoration, the treasure at the object's focal point, and difficulty that
- *     varies by object. We also chose the five objects.
- *   - A.I.-written: all of the Java code in this file (and the shape-picker dialog
- *     in MainForGameTesting.java) was written by Claude (Anthropic, Opus model)
- *     from that design document. Claude also tested it on thousands of seeds and
- *     sizes, rendered preview images, and revised the drawing (thick rock outlines
- *     and rock lines) when the first version's shapes were hard to see.
- *   - No lines of code in this file were written by hand.
- *
- * KEY POINTS OF THE ALGORITHM
- *
- *  1. Template + randomness. Each object is a "template": a function that, given a
- *     point in a normalized world box, says which ZONE the point belongs to
- *     (0 = outside the object, a positive number = a part of the object such as a
- *     pumpkin lobe or a tree tier, PATH = an open corridor such as a garland or a
- *     quad sidewalk, SOLID = solid rock such as a jack-o'-lantern eye or a building).
- *     Every template is built with random parameters (number of lobes/tiers, stripe
- *     styles, wing angles, sizes, offsets...) so each seed gives a different but
- *     recognizable object.
- *
- *  2. Rasterize onto the room lattice. Rooms are the odd (x, y) cells; the cells
- *     between rooms are walls that can be opened. Each room takes the zone of the
- *     template at its center. The template is scaled to fit the grid while keeping
- *     its proportions.
- *
- *  3. The outline cycle (double walls). Every room inside the object that touches
- *     the outside becomes part of a RING corridor whose rooms are all opened to each
- *     other. With walls on both sides it forms a loop that traces the silhouette:
- *     two parallel walls with a path between them, which is what makes the object
- *     readable when zoomed out.
- *
- *  4. A different labyrinth texture per region. Each connected group of rooms of
- *     the same zone gets its own perfect maze: inside the object a recursive
- *     backtracker (long winding corridors, labyrinth feel), outside a randomized
- *     Prim's algorithm (short, bushy dead ends). The contrast in texture also helps
- *     the shape stand out.
- *
- *  5. Stitching regions together (Kruskal on regions). All walls between two
- *     different regions are shuffled, and a union-find structure opens exactly
- *     enough of them to connect everything. That guarantees a path to the treasure.
- *     Doors through the outline are always TREES (the dragon must burn its way into
- *     the object). The treasure "vault" can never be entered straight from outside,
- *     and its doors are always trees too. Depending on difficulty a few extra
- *     gates, doors and tree loops are added.
- *
- *  6. Decoration. Templates can ask for decorative trees (pumpkin stem and vine,
- *     Easter-egg flower band, forest floor, tree-lined quad). Trees are always
- *     passable after burning, so they never break solvability.
- *
- *  7. Portals as markers. Portal exits are placed on landmark points of the object
- *     (pumpkin outline, Christmas ornaments, egg polka dots, dragon wing tips and
- *     claws, quad corners). Their entrances go on dead ends outside the object
- *     (shortcuts). On harder objects a few "detour" portals hidden in dead ends
- *     inside the object send you back outside, so you have to walk in again.
- *     Entrances only replace dead-end rooms, so they never cut a corridor.
- *
- *  8. Start and verification. A BFS from the treasure (walking only, no portals)
- *     finds the outside rooms farthest from it; the start is a random one of
- *     those. Two final checks use the game's rules (walls block, trees can be
- *     burnt, portal entrances teleport one way):
- *       - a forward BFS from the start proves the treasure is reachable;
- *       - a backward BFS from the treasure finds every cell that can still reach
- *         it, and every cell reachable from the start must be one of them. So no
- *         portal (or anything else) can ever strand the player.
- *
- * VIDEO HELPER: call setRecordStages(true) before generate(...), then
- * writeStageFiles("levels/stage") to save the maze as it is built
- * (template, carving frames, joining regions, loops and trees, final level).
- *
- * Use new CreativeMazeGenerator(Shape.PUMPKIN) to choose the object, or
- * new CreativeMazeGenerator() to let the seed choose it. Shapes are clearest at
- * 41 x 41 and above.
- */
 public class CreativeMazeGenerator implements MazeGenerator {
 
-    /** The objects the player can choose from. */
     public enum Shape {
         EASTER_EGG("Easter Egg", 1),
         PUMPKIN("Pumpkin", 2),
@@ -102,7 +15,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
         DRAGON("Dragon", 3);
 
         public final String label;
-        /** 1 = easy, 2 = medium, 3 = hard. */
         public final int difficulty;
 
         Shape(String label, int difficulty) {
@@ -123,35 +35,36 @@ public class CreativeMazeGenerator implements MazeGenerator {
     private final List<String> stageNames = new ArrayList<>();
     private final List<char[][]> stageGrids = new ArrayList<>();
 
-    /** The seed chooses the object. */
     public CreativeMazeGenerator() {
         this(null);
     }
 
-    /** Always builds the given object (null = let the seed choose). */
     public CreativeMazeGenerator(Shape shape) {
         this.fixedShape = shape;
     }
 
-    /** The object used by the most recent call to generate. */
     public Shape getLastShape() {
         return lastShape;
     }
 
-    /** Turn on to keep snapshots of the maze as it is built (for explaining the algorithm). */
     public void setRecordStages(boolean on) {
         recordStages = on;
     }
 
-    /** Names of the snapshots kept by the most recent generate call. */
+    /** Corridor width in cells per difficulty: index 1 = easy, 2 = medium, 3 = hard. */
+    static final int[] PATH_WIDTH = {1, 2, 1, 1};
+
+    private int pathWidthOverride = 0;
+
+    /** Force a corridor width (>= 1) for every object; 0 = use PATH_WIDTH by difficulty. */
+    public void setPathWidth(int width) {
+        pathWidthOverride = Math.max(0, width);
+    }
+
     public List<String> getStageNames() {
         return new ArrayList<>(stageNames);
     }
 
-    /**
-     * Writes each snapshot of the most recent generate call as a level-format text
-     * file: prefix_000_Template.txt, prefix_001_Carving.txt, ...
-     */
     public void writeStageFiles(String prefix) throws java.io.IOException {
         for (int i = 0; i < stageGrids.size(); i++) {
             String name = stageNames.get(i).replaceAll("[^A-Za-z0-9]+", "_");
@@ -180,13 +93,43 @@ public class CreativeMazeGenerator implements MazeGenerator {
         stageNames.clear();
         stageGrids.clear();
 
+        // The maze is built on a logical lattice (1-cell walls, 1-cell rooms), then every
+        // room is widened to pw cells. Walls stay 1 cell thick.
+        int pw = pathWidthOverride > 0 ? pathWidthOverride : PATH_WIDTH[shape.difficulty];
+        int rw = (width - 1) / (pw + 1), rh = (height - 1) / (pw + 1);
+        int lw = 2 * rw + 1, lh = 2 * rh + 1;
+        if (lw < 9 || lh < 9) {
+            throw new IllegalArgumentException("Grid too small for corridor width " + pw);
+        }
+
         Template template = createTemplate(shape, rnd);
-        Builder builder = new Builder(width, height, shape.difficulty, template, rnd);
+        Builder builder = new Builder(lw, lh, shape.difficulty, template, rnd);
         if (recordStages) {
             builder.stageNames = stageNames;
             builder.stageGrids = stageGrids;
         }
-        char[][] g = builder.build();
+        char[][] g = expand(builder.build(), pw, width, height);
+        for (int i = 0; i < stageGrids.size(); i++) {
+            stageGrids.set(i, expand(stageGrids.get(i), pw, width, height));
+        }
+
+        // Re-check the finished (widened) level with the game's rules.
+        if (pw > 1) {
+            Builder check = new Builder(width, height, shape.difficulty, template, rnd);
+            for (int y = 0; y < height; y++) check.g[y] = g[y];
+            int sx = -1, sy = -1;
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) if (g[y][x] == '*') { sx = x; sy = y; }
+            }
+            if (!check.solvable(sx, sy) || !check.noPlaceToGetStuck(sx, sy)) {
+                for (char[] row : g) {
+                    for (int x = 0; x < row.length; x++) if (row[x] >= 'a' && row[x] <= 'z') row[x] = '.';
+                }
+                if (!check.solvable(sx, sy) || !check.noPlaceToGetStuck(sx, sy)) {
+                    throw new IllegalStateException("Widened maze is not solvable.");
+                }
+            }
+        }
 
         MazeGrid maze = new MazeGrid(width, height);
         for (int y = 0; y < height; y++) {
@@ -198,40 +141,58 @@ public class CreativeMazeGenerator implements MazeGenerator {
         return maze;
     }
 
-    // =====================================================================
-    //  Zone codes returned by templates
-    // =====================================================================
+    /** First output cell of logical row/column i: walls (even i) are 1 wide, rooms (odd i) pw wide. */
+    private static int start(int i, int pw) {
+        return (i / 2) * (pw + 1) + (i % 2);
+    }
+
+    private static int size(int i, int pw) {
+        return i % 2 == 0 ? 1 : pw;
+    }
+
+    /**
+     * Widens every room to a pw x pw block (door cells become 1 x pw), pads with stone to
+     * outW x outH. Portals, start and treasure stay a single cell inside an open block, so
+     * every letter still names exactly one cell.
+     */
+    static char[][] expand(char[][] g, int pw, int outW, int outH) {
+        char[][] out = new char[outH][outW];
+        for (char[] row : out) java.util.Arrays.fill(row, '#');
+        for (int ly = 0; ly < g.length; ly++) {
+            for (int lx = 0; lx < g[ly].length; lx++) {
+                char c = g[ly][lx];
+                boolean special = c != '#' && c != '.' && c != '^';
+                char fill = special ? '.' : c;
+                int xs = start(lx, pw), ys = start(ly, pw);
+                for (int y = ys; y < ys + size(ly, pw); y++) {
+                    for (int x = xs; x < xs + size(lx, pw); x++) out[y][x] = fill;
+                }
+                if (special) out[ys][xs] = c;
+            }
+        }
+        return out;
+    }
 
     static final int OUTSIDE = 0;
     static final int PATH = -1;
     static final int SOLID = -2;
-    static final int LINE = -3;   // a thin rock line drawn by the template (e.g. sidewalk edges)
+    static final int LINE = -3;
 
-    // Room kinds used by the builder
-    private static final int K_OUT = 0;    // outside the object
-    private static final int K_CORR = 1;   // open corridor: outline ring or template path
-    private static final int K_ZONE = 2;   // labyrinth inside the object
-    private static final int K_SOLID = 3;  // filled with rock
-    private static final int K_BAND = 4;   // rock line (outline or part boundary) that gates can cross
+    private static final int K_OUT = 0;
+    private static final int K_CORR = 1;
+    private static final int K_ZONE = 2;
+    private static final int K_SOLID = 3;
+    private static final int K_BAND = 4;
 
     private static Template createTemplate(Shape shape, Random r) {
         switch (shape) {
-            case EASTER_EGG:
-                return new Egg(r);
-            case PUMPKIN:
-                return new Pumpkin(r);
-            case CHRISTMAS_TREE:
-                return new ChristmasTree(r);
-            case AUGUSTANA_QUAD:
-                return new Quad(r);
-            default:
-                return new Dragon(r);
+            case EASTER_EGG: return new Egg(r);
+            case PUMPKIN: return new Pumpkin(r);
+            case CHRISTMAS_TREE: return new ChristmasTree(r);
+            case AUGUSTANA_QUAD: return new Quad(r);
+            default: return new Dragon(r);
         }
     }
-
-    // =====================================================================
-    //  The builder: turns a template into a maze
-    // =====================================================================
 
     private static final class Builder {
         final int W, H, RW, RH, N;
@@ -239,26 +200,24 @@ public class CreativeMazeGenerator implements MazeGenerator {
         final Template t;
         final Random rnd;
         final char[][] g;
-        List<String> stageNames;   // non-null only when recording snapshots
+        List<String> stageNames;
         List<char[][]> stageGrids;
         int carveSteps, frameStep;
 
-        // world <-> grid mapping: worldX = (cellX - ox) / scale
         double ox, oy, scale;
 
-        int[] cls;    // template zone per room
-        int[] kind;   // K_* per room
-        int[] comp;   // region id per room (-1 = solid)
+        int[] cls;
+        int[] kind;
+        int[] comp;
         int compCount;
         int[] compKind, compKey;
-        int[] compStart, compRooms; // rooms grouped by region
+        int[] compStart, compRooms;
 
-        // difficulty settings                     easy   medium  hard
-        final int targetGates;          //            3      2       1
-        final double loopFraction;      //          .08    .04    .015
-        final double treeDoorChance;    //          .15    .30     .45
-        final double extraDoorChance;   //          .50    .20     .00
-        final int maxDoorsPerPair;      //            3      2       1
+        final int targetGates;
+        final double loopFraction;
+        final double treeDoorChance;
+        final double extraDoorChance;
+        final int maxDoorsPerPair;
 
         Builder(int w, int h, int difficulty, Template t, Random rnd) {
             this.W = w;
@@ -285,7 +244,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             stageGrids.add(copy);
         }
 
-        /** Snapshot of the picture alone: rock lines and solid parts on an empty field. */
         void snapTemplate() {
             if (stageGrids == null) return;
             for (int y = 0; y < H; y++) {
@@ -328,7 +286,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             return g;
         }
 
-        // ---------- 1. scale the template into the grid ----------
         void fitTemplate() {
             int margin = Math.max(2, (int) Math.round(Math.min(W, H) * 0.04));
             double availW = Math.max(2, W - 2 - 2 * margin);
@@ -343,7 +300,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             t.finish();
         }
 
-        // ---------- 2. which zone / kind is each room ----------
         void classifyRooms() {
             cls = new int[N];
             kind = new int[N];
@@ -356,15 +312,12 @@ public class CreativeMazeGenerator implements MazeGenerator {
                 if (c == SOLID) kind[id] = K_SOLID;
                 else if (c == OUTSIDE) kind[id] = K_OUT;
                 else if (c != t.focalZone && touchesOutside(id)) {
-                    kind[id] = K_BAND;                                 // thick outline wall
+                    kind[id] = K_BAND;
                     outline[id] = true;
                 } else if (c == PATH) kind[id] = K_CORR;
                 else if (c == LINE) kind[id] = K_BAND;
                 else kind[id] = K_ZONE;
             }
-            // Boundaries between two parts of the object become thin rock lines
-            // (pumpkin ribs, tree tiers, egg stripes, wing bones...). The vault
-            // keeps its rooms; its neighbours become the line instead.
             for (int id = 0; id < N; id++) {
                 if (kind[id] != K_ZONE || cls[id] == t.focalZone) continue;
                 for (int nb : neighbors(id)) {
@@ -376,13 +329,10 @@ public class CreativeMazeGenerator implements MazeGenerator {
                     }
                 }
             }
-            // The outline cycle: every labyrinth room hugging the outline wall is
-            // opened up into one corridor that runs all the way around the object.
             for (int id = 0; id < N; id++) {
                 if (kind[id] != K_ZONE || cls[id] == t.focalZone) continue;
                 if (nearOutline(id, outline)) kind[id] = K_CORR;
             }
-            // Safety: keep only the largest connected group of non-solid rooms.
             int[] mark = new int[N];
             java.util.Arrays.fill(mark, -1);
             int bestLabel = -1, bestSize = 0, label = 0;
@@ -413,7 +363,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             }
         }
 
-        /** A room of the object with a lattice neighbour outside the object (or off the grid). */
         boolean touchesOutside(int id) {
             for (int nb : neighbors(id)) {
                 if (nb < 0 || cls[nb] == OUTSIDE) return true;
@@ -421,7 +370,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             return false;
         }
 
-        /** Any of the 8 surrounding rooms is part of the outline wall. */
         boolean nearOutline(int id, boolean[] outline) {
             int x = rx(id), y = ry(id);
             for (int dy = -1; dy <= 1; dy++) {
@@ -434,7 +382,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             return false;
         }
 
-        /** The four lattice neighbours of a room (-1 when off the grid). */
         int[] neighbors(int id) {
             int x = rx(id), y = ry(id);
             return new int[]{
@@ -453,7 +400,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             }
         }
 
-        // ---------- 3. connected regions of same-kind rooms ----------
         void buildRegions() {
             comp = new int[N];
             java.util.Arrays.fill(comp, -1);
@@ -486,7 +432,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
                 compKind[i] = kinds.get(i);
                 compKey[i] = keys.get(i);
             }
-            // group rooms by region (counting sort)
             compStart = new int[compCount + 1];
             for (int id = 0; id < N; id++) if (comp[id] >= 0) compStart[comp[id] + 1]++;
             for (int i = 0; i < compCount; i++) compStart[i + 1] += compStart[i];
@@ -495,7 +440,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             for (int id = 0; id < N; id++) if (comp[id] >= 0) compRooms[fillPos[comp[id]]++] = id;
         }
 
-        // ---------- 4. carve each region ----------
         void carveRegions() {
             for (char[] row : g) java.util.Arrays.fill(row, '#');
             for (int id = 0; id < N; id++) {
@@ -506,7 +450,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             for (int c = 0; c < compCount; c++) {
                 int from = compStart[c], to = compStart[c + 1];
                 if (compKind[c] == K_CORR) {
-                    // open corridor: every pair of neighbouring rooms is connected
                     for (int i = from; i < to; i++) {
                         int id = compRooms[i];
                         int right = rx(id) + 1 < RW ? id + 1 : -1;
@@ -516,7 +459,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
                     }
                     continue;
                 }
-                // growing tree: newest = recursive backtracker, random = Prim's
                 boolean prim = compKind[c] == K_OUT;
                 int start = compRooms[from + rnd.nextInt(to - from)];
                 int n = 0;
@@ -547,13 +489,9 @@ public class CreativeMazeGenerator implements MazeGenerator {
             g[(cy(a) + cy(b)) / 2][(cx(a) + cx(b)) / 2] = c;
         }
 
-        // ---------- 5. connect the regions (Kruskal over regions) ----------
         final List<int[]> gates = new ArrayList<>();
 
         void connectRegions() {
-            // Candidate doors: {regionA, regionB, x1, y1, [x2, y2, x3, y3]} = the cells to open.
-            // Either a single wall between two neighbouring regions, or a passage
-            // straight through one room of a rock line (room + the two walls beside it).
             List<int[]> cand = new ArrayList<>();
             for (int id = 0; id < N; id++) {
                 if (comp[id] >= 0) {
@@ -583,19 +521,15 @@ public class CreativeMazeGenerator implements MazeGenerator {
             for (int i = 0; i < compCount; i++) parent[i] = i;
             HashMap<Long, Integer> doorsPerPair = new HashMap<>();
 
-            // pass 1: never let the outside open straight into the treasure vault
             for (int[] e : cand) {
                 if (isVaultOutline(e)) continue;
                 if (union(parent, e[0], e[1])) openDoor(e, doorsPerPair);
             }
-            // pass 2: connect anything still separate
             for (int[] e : cand) {
                 if (union(parent, e[0], e[1])) openDoor(e, doorsPerPair);
             }
-            // pass 3 (safety net): tunnel through rock lines for regions still cut off
             linkLeftovers(parent);
 
-            // extra gates through the outline, spread out
             int minGap = Math.max(6, (W + H) / 8);
             for (int[] e : cand) {
                 if (gates.size() >= targetGates) break;
@@ -609,7 +543,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
                 }
                 if (farEnough) openDoor(e, doorsPerPair);
             }
-            // extra doors between inner regions (more routes on easier objects)
             if (extraDoorChance > 0) {
                 for (int[] e : cand) {
                     if (isOutline(e) || !allWall(e)) continue;
@@ -628,7 +561,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             return true;
         }
 
-        /** Connects any region not yet joined to the rest by a burnable tunnel through rock lines. */
         void linkLeftovers(int[] parent) {
             int main = -1;
             for (int c = 0; c < compCount; c++) {
@@ -693,10 +625,10 @@ public class CreativeMazeGenerator implements MazeGenerator {
         void openDoor(int[] e, HashMap<Long, Integer> doorsPerPair) {
             char c;
             if (isOutline(e)) {
-                c = '^';                       // burn your way into the object
+                c = '^';
                 gates.add(new int[]{e[2], e[3]});
             } else if (isVault(e[0]) || isVault(e[1])) {
-                c = '^';                       // the treasure vault is sealed by a tree
+                c = '^';
             } else {
                 c = rnd.nextDouble() < treeDoorChance ? '^' : '.';
             }
@@ -721,7 +653,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             return a;
         }
 
-        // ---------- 6a. tree loops ("a tree instead of a wall") ----------
         void addLoops() {
             int open = 0;
             for (int id = 0; id < N; id++) if (kind[id] == K_OUT || kind[id] == K_ZONE) open++;
@@ -740,7 +671,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             }
         }
 
-        // ---------- 6b. decorative trees from the template ----------
         void decorate() {
             for (int y = 1; y < H - 1; y++) {
                 for (int x = 1; x < W - 1; x++) {
@@ -751,7 +681,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             }
         }
 
-        // ---------- 7. treasure at the focal point ----------
         int placeTreasure() {
             double fx = t.focalX * scale + ox, fy = t.focalY * scale + oy;
             int best = nearestRoom(fx, fy, 0);
@@ -762,7 +691,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             return best;
         }
 
-        /** level 0: vault room, 1: any labyrinth room in the object, 2: any room in the object, 3: anything. */
         int nearestRoom(double fx, double fy, int level) {
             int best = -1;
             double bestD = Double.MAX_VALUE;
@@ -786,7 +714,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             return best;
         }
 
-        // ---------- 8. portals ----------
         int degree(int id) {
             int x = cx(id), y = cy(id), d = 0;
             if (g[y][x + 1] != '#') d++;
@@ -812,7 +739,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             boolean[] used = new boolean[N];
             used[treasure] = true;
 
-            // dead ends (leaves) are the only safe places for entrances
             List<Integer> outLeaves = new ArrayList<>();
             List<Integer> inLeaves = new ArrayList<>();
             List<Integer> outRooms = new ArrayList<>();
@@ -831,7 +757,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             List<double[]> markers = new ArrayList<>(t.markers);
             Collections.shuffle(markers, rnd);
 
-            // helpful portals: outside dead end -> landmark inside the object
             for (double[] m : markers) {
                 if (helpful <= 0 || letter > 'z' || outLeaves.isEmpty()) break;
                 int exit = nearestFree(m[0] * scale + ox, m[1] * scale + oy, used);
@@ -851,8 +776,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
                 letter++;
                 helpful--;
             }
-            // detour portals: dead end inside the object -> back outside (never a dead trap:
-            // the outside is connected to everything, see noPlaceToGetStuck)
             for (int i = 0; i < detours && letter <= 'z'; i++) {
                 int ent = -1, exit = -1;
                 while (!inLeaves.isEmpty() && ent < 0) {
@@ -887,7 +810,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             return best;
         }
 
-        // ---------- 9. start far from the treasure, then verify ----------
         void placeStartAndVerify(int treasure) {
             int[] dist = walkDistances(cx(treasure), cy(treasure));
             int start = pickStart(dist, true);
@@ -896,7 +818,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             g[cy(start)][cx(start)] = '*';
 
             if (!solvable(cx(start), cy(start)) || !noPlaceToGetStuck(cx(start), cy(start))) {
-                // Should never happen; remove portal entrances as a last resort.
                 for (char[] row : g) {
                     for (int x = 0; x < row.length; x++) {
                         if (row[x] >= 'a' && row[x] <= 'z') row[x] = '.';
@@ -910,14 +831,9 @@ public class CreativeMazeGenerator implements MazeGenerator {
         }
 
         static boolean standable(char c) {
-            return c != '#' && !(c >= 'a' && c <= 'z');   // you never stand on an entrance
+            return c != '#' && !(c >= 'a' && c <= 'z');
         }
 
-        /**
-         * True if every cell the player can reach from the start can still reach the
-         * treasure. Backward BFS from the treasure over the one-way move graph marks
-         * the cells that can finish; forward BFS from the start must stay inside them.
-         */
         boolean noPlaceToGetStuck(int sx, int sy) {
             List<List<Integer>> entrances = new ArrayList<>();
             for (int i = 0; i < 26; i++) entrances.add(new ArrayList<>());
@@ -937,7 +853,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             while (!q.isEmpty()) {
                 int v = q.poll();
                 int vx = v % W, vy = v / W;
-                // walking: any standable neighbour u can step into v
                 for (int k = 0; k < 4; k++) {
                     int ux = vx + dx[k], uy = vy + dy[k];
                     if (ux < 0 || uy < 0 || ux >= W || uy >= H) continue;
@@ -947,7 +862,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
                         q.add(u);
                     }
                 }
-                // teleporting: if v is exit 'X', anyone next to an entrance 'x' lands here
                 char c = g[vy][vx];
                 if (c >= 'A' && c <= 'Z') {
                     for (int e : entrances.get(c - 'A')) {
@@ -963,7 +877,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
                     }
                 }
             }
-            // forward: everything reachable from the start must be able to finish
             int[] exitPos = new int[26];
             java.util.Arrays.fill(exitPos, -1);
             for (int y = 0; y < H; y++) {
@@ -1013,7 +926,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             return g[cy(id)][cx(id)] == '.' && dist[cy(id) * W + cx(id)] > 0;
         }
 
-        /** Walking distance (in cells) from (sx, sy); portal entrances are treated as blocked. */
         int[] walkDistances(int sx, int sy) {
             int[] dist = new int[W * H];
             java.util.Arrays.fill(dist, -1);
@@ -1037,7 +949,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             return dist;
         }
 
-        /** BFS with the game's rules: walls block, trees can be burnt, entrances teleport. */
         boolean solvable(int sx, int sy) {
             int[] exitPos = new int[26];
             java.util.Arrays.fill(exitPos, -1);
@@ -1076,10 +987,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
         }
     }
 
-    // =====================================================================
-    //  Geometry helpers
-    // =====================================================================
-
     static double jit(Random r, double amount) {
         return (r.nextDouble() * 2 - 1) * amount;
     }
@@ -1109,14 +1016,8 @@ public class CreativeMazeGenerator implements MazeGenerator {
         return in;
     }
 
-    // =====================================================================
-    //  Templates
-    //  World coordinates: x in [-aspect, aspect], y in [-1, 1], y points down.
-    // =====================================================================
-
     abstract static class Template {
         final double aspect;
-        /** World units per grid cell (set by the builder before sampling). */
         double cell = 0.05;
         double focalX, focalY;
         int focalZone = Integer.MIN_VALUE;
@@ -1126,24 +1027,19 @@ public class CreativeMazeGenerator implements MazeGenerator {
             this.aspect = aspect;
         }
 
-        /** Zone of a world point: OUTSIDE, PATH, SOLID or a positive zone id. */
         abstract int zone(double x, double y);
 
-        /** Chance (0..1) that an open cell at this point becomes a decorative tree. */
         double treeDensity(double x, double y) {
             return 0;
         }
 
-        /** Called once the resolution (cell) is known. */
         void finish() {
         }
 
-        /** Half-thickness for a drawn line so it stays 4-connected at this resolution. */
         double band(double minWorld, double slope) {
             return Math.max(minWorld, (1 + Math.abs(slope)) * cell * 1.05);
         }
 
-        /** Points just inside the silhouette, found by walking out from a center. */
         void outlineMarkers(int count, double cx, double cy, double phase) {
             for (int k = 0; k < count; k++) {
                 double a = phase + 2 * Math.PI * k / count;
@@ -1162,10 +1058,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
         }
     }
 
-    // ---------------------------------------------------------------------
-    //  Easter egg (easy): wavy / zig-zag stripes, polka-dot portals,
-    //  a medallion vault in the middle, a band of "flowers", grass below.
-    // ---------------------------------------------------------------------
     static final class Egg extends Template {
         final double[] sy = new double[4], amp = new double[4], per = new double[4], phase = new double[4];
         final int[] style = new int[4];
@@ -1178,7 +1070,7 @@ public class CreativeMazeGenerator implements MazeGenerator {
             double[] base = {-0.62, -0.30, 0.30, 0.62};
             for (int i = 0; i < 4; i++) {
                 sy[i] = base[i] + jit(r, 0.04);
-                style[i] = r.nextInt(3);                 // 0 straight, 1 zig-zag, 2 wave
+                style[i] = r.nextInt(3);
                 amp[i] = style[i] == 0 ? 0 : 0.05 + jit(r, 0.015);
                 per[i] = 0.22 + r.nextDouble() * 0.12;
                 phase[i] = r.nextDouble();
@@ -1236,15 +1128,11 @@ public class CreativeMazeGenerator implements MazeGenerator {
 
         @Override
         double treeDensity(double x, double y) {
-            if (!inEgg(x, y)) return (y > 0.88 && y < 1.0 && Math.abs(x) < aspect) ? 0.35 : 0;   // grass
-            return zone(x, y) == 1 + flowerBand ? 0.30 : 0;        // flower band
+            if (!inEgg(x, y)) return (y > 0.88 && y < 1.0 && Math.abs(x) < aspect) ? 0.35 : 0;
+            return zone(x, y) == 1 + flowerBand ? 0.30 : 0;
         }
     }
 
-    // ---------------------------------------------------------------------
-    //  Pumpkin (medium): 3 or 5 lobes whose overlaps draw the ribs,
-    //  a jack-o'-lantern face in solid rock, nose vault, tree stem and vine.
-    // ---------------------------------------------------------------------
     static final class Pumpkin extends Template {
         final int n;
         final double[] lx, lrx, lry;
@@ -1287,7 +1175,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             sAy = -0.55;
             sBx = 0.10 + jit(r, 0.06);
             sBy = -0.93;
-            // a curly vine growing from the stem
             int side = r.nextBoolean() ? 1 : -1;
             vineX = new double[8];
             vineY = new double[8];
@@ -1345,10 +1232,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
         }
     }
 
-    // ---------------------------------------------------------------------
-    //  Christmas tree (medium): 3-4 overlapping tiers, open garlands,
-    //  ornament portals, star vault on top, trunk, little forest at the base.
-    // ---------------------------------------------------------------------
     static final class ChristmasTree extends Template {
         final int n;
         final double[] top, bot, w, gMid, gTilt;
@@ -1387,7 +1270,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
             focalX = starCx;
             focalY = starCy;
             focalZone = 30;
-            // ornaments
             for (int i = 0; i < n; i++) {
                 int count = 2 + r.nextInt(2);
                 for (int k = 0; k < count; k++) {
@@ -1423,7 +1305,7 @@ public class CreativeMazeGenerator implements MazeGenerator {
                 if (i > 0) {
                     double u = x / w[i];
                     double gy = gMid[i] + gTilt[i] * u + 0.07 * u * u;
-                    if (Math.abs(y - gy) < gHalf) return PATH;   // garland
+                    if (Math.abs(y - gy) < gHalf) return PATH;
                 }
                 return 1 + i;
             }
@@ -1438,11 +1320,6 @@ public class CreativeMazeGenerator implements MazeGenerator {
         }
     }
 
-    // ---------------------------------------------------------------------
-    //  Augustana Quad (medium), stylized: a rounded lawn crossed by
-    //  diagonal sidewalks, a central plaza vault, Old Main with its dome to
-    //  the north, halls around it, and a tree-lined edge.
-    // ---------------------------------------------------------------------
     static final class Quad extends Template {
         final double LX, LY, rc, plazaR;
         final boolean south, eastWest;
@@ -1500,16 +1377,15 @@ public class CreativeMazeGenerator implements MazeGenerator {
             double d = Math.sqrt(x * x + y * y);
             double pr = Math.max(plazaR, 4.5 * cell);
             double edge = pathH + lineH;
-            if (d < Math.max(pr - edge, 1.2 * cell)) return 50;           // plaza (vault)
-            // distance to the nearest sidewalk centre line
-            double pd = Math.abs(d - pr);                                  // plaza ring walk
-            pd = Math.min(pd, segDist(x, y, -LX, -LY, LX, LY));            // diagonals
+            if (d < Math.max(pr - edge, 1.2 * cell)) return 50;
+            double pd = Math.abs(d - pr);
+            pd = Math.min(pd, segDist(x, y, -LX, -LY, LX, LY));
             pd = Math.min(pd, segDist(x, y, -LX, LY, LX, -LY));
-            if (y < 0) pd = Math.min(pd, Math.abs(x));                     // walk to Old Main
+            if (y < 0) pd = Math.min(pd, Math.abs(x));
             if (south && y > 0) pd = Math.min(pd, Math.abs(x));
             if (eastWest) pd = Math.min(pd, Math.abs(y));
             if (pd < pathH) return PATH;
-            if (pd < edge) return LINE;                                    // sidewalk edge
+            if (pd < edge) return LINE;
             int z = 1;
             if (y * LX - x * LY > 0) z += 1;
             if (y * LX + x * LY > 0) z += 2;
@@ -1521,24 +1397,19 @@ public class CreativeMazeGenerator implements MazeGenerator {
         double treeDensity(double x, double y) {
             if (inLawn(x, y)) {
                 int z = zone(x, y);
-                return z > 0 && z != 50 ? 0.05 : 0;                         // trees on the lawn
+                return z > 0 && z != 50 ? 0.05 : 0;
             }
             double ax = Math.abs(x), ay = Math.abs(y);
             double gap = 2.6 * cell;
             boolean nearEdge = ax <= LX + gap && ay <= LY + gap;
-            return nearEdge ? 0.45 : 0;                                    // tree-lined quad
+            return nearEdge ? 0.45 : 0;
         }
     }
 
-    // ---------------------------------------------------------------------
-    //  Dragon (hard), side view facing right: body, neck, head with horns,
-    //  wing with open "bone" corridors, tail with a spade, legs.
-    //  The treasure vault is the eye.
-    // ---------------------------------------------------------------------
     static final class Dragon extends Template {
         final double bcx, bcy, brx, bry, hx, hy, hrx, hry;
         final double nAx, nAy, nR;
-        final double sx, sy;                 // wing shoulder
+        final double sx, sy;
         final double[] tipX = new double[3], tipY = new double[3], boneAng = new double[3];
         final double[] wingX, wingY;
         final double[] tailX, tailY, tailR;
@@ -1646,7 +1517,7 @@ public class CreativeMazeGenerator implements MazeGenerator {
         @Override
         double treeDensity(double x, double y) {
             boolean ground = y > 0.92 && y < 1.0 && Math.abs(x) < aspect;
-            return ground && zone(x, y) == OUTSIDE ? 0.3 : 0;      // forest floor
+            return ground && zone(x, y) == OUTSIDE ? 0.3 : 0;
         }
     }
 }
