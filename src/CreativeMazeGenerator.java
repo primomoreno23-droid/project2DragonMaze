@@ -14,13 +14,18 @@ import java.util.Random;
  *
  * @author YOU
  *
- * TODO: Cite A.I. usage, and if you used A.I. describe how you guided it.
- *   Draft (edit to match what you actually did): Our team designed the concept
- *   (object-shaped mazes chosen by the player, a double-walled outline cycle,
- *   portals as visual markers, trees used both as burnable gates and decoration,
- *   treasure at the focal point, difficulty varying by object). Claude (Anthropic)
- *   was given that design document and wrote this implementation; we reviewed,
- *   tested and tuned it.
+ * A.I. USAGE (draft: edit so it matches exactly what you did):
+ *   - Human-designed: the concept and design document: the player chooses an
+ *     object, the maze draws that object when zoomed out, a double-walled outline
+ *     cycle, portals used as visual markers, trees used both as burnable gates and
+ *     decoration, the treasure at the object's focal point, and difficulty that
+ *     varies by object. We also chose the five objects.
+ *   - A.I.-written: all of the Java code in this file (and the shape-picker dialog
+ *     in MainForGameTesting.java) was written by Claude (Anthropic, Opus model)
+ *     from that design document. Claude also tested it on thousands of seeds and
+ *     sizes, rendered preview images, and revised the drawing (thick rock outlines
+ *     and rock lines) when the first version's shapes were hard to see.
+ *   - No lines of code in this file were written by hand.
  *
  * KEY POINTS OF THE ALGORITHM
  *
@@ -65,14 +70,22 @@ import java.util.Random;
  *  7. Portals as markers. Portal exits are placed on landmark points of the object
  *     (pumpkin outline, Christmas ornaments, egg polka dots, dragon wing tips and
  *     claws, quad corners). Their entrances go on dead ends outside the object
- *     (shortcuts). On harder objects some "trap" portals inside the object throw
- *     you back outside. Entrances only replace dead-end rooms, so they never cut a
- *     corridor.
+ *     (shortcuts). On harder objects a few "detour" portals hidden in dead ends
+ *     inside the object send you back outside, so you have to walk in again.
+ *     Entrances only replace dead-end rooms, so they never cut a corridor.
  *
  *  8. Start and verification. A BFS from the treasure (walking only, no portals)
  *     finds the outside rooms farthest from it; the start is a random one of
- *     those. A final BFS using the game's rules (walls block, trees can be burnt,
- *     portal entrances teleport) confirms the treasure is reachable.
+ *     those. Two final checks use the game's rules (walls block, trees can be
+ *     burnt, portal entrances teleport one way):
+ *       - a forward BFS from the start proves the treasure is reachable;
+ *       - a backward BFS from the treasure finds every cell that can still reach
+ *         it, and every cell reachable from the start must be one of them. So no
+ *         portal (or anything else) can ever strand the player.
+ *
+ * VIDEO HELPER: call setRecordStages(true) before generate(...), then
+ * writeStageFiles("levels/stage") to save the maze as it is built
+ * (template, carving frames, joining regions, loops and trees, final level).
  *
  * Use new CreativeMazeGenerator(Shape.PUMPKIN) to choose the object, or
  * new CreativeMazeGenerator() to let the seed choose it. Shapes are clearest at
@@ -106,6 +119,9 @@ public class CreativeMazeGenerator implements MazeGenerator {
 
     private final Shape fixedShape;
     private Shape lastShape;
+    private boolean recordStages;
+    private final List<String> stageNames = new ArrayList<>();
+    private final List<char[][]> stageGrids = new ArrayList<>();
 
     /** The seed chooses the object. */
     public CreativeMazeGenerator() {
@@ -120,6 +136,30 @@ public class CreativeMazeGenerator implements MazeGenerator {
     /** The object used by the most recent call to generate. */
     public Shape getLastShape() {
         return lastShape;
+    }
+
+    /** Turn on to keep snapshots of the maze as it is built (for explaining the algorithm). */
+    public void setRecordStages(boolean on) {
+        recordStages = on;
+    }
+
+    /** Names of the snapshots kept by the most recent generate call. */
+    public List<String> getStageNames() {
+        return new ArrayList<>(stageNames);
+    }
+
+    /**
+     * Writes each snapshot of the most recent generate call as a level-format text
+     * file: prefix_000_Template.txt, prefix_001_Carving.txt, ...
+     */
+    public void writeStageFiles(String prefix) throws java.io.IOException {
+        for (int i = 0; i < stageGrids.size(); i++) {
+            String name = stageNames.get(i).replaceAll("[^A-Za-z0-9]+", "_");
+            String file = String.format("%s_%03d_%s.txt", prefix, i, name);
+            try (java.io.PrintWriter out = new java.io.PrintWriter(new java.io.FileWriter(file))) {
+                for (char[] row : stageGrids.get(i)) out.println(new String(row));
+            }
+        }
     }
 
     @Override
@@ -137,9 +177,16 @@ public class CreativeMazeGenerator implements MazeGenerator {
             shape = Shape.values()[rnd.nextInt(Shape.values().length)];
         }
         lastShape = shape;
+        stageNames.clear();
+        stageGrids.clear();
 
         Template template = createTemplate(shape, rnd);
-        char[][] g = new Builder(width, height, shape.difficulty, template, rnd).build();
+        Builder builder = new Builder(width, height, shape.difficulty, template, rnd);
+        if (recordStages) {
+            builder.stageNames = stageNames;
+            builder.stageGrids = stageGrids;
+        }
+        char[][] g = builder.build();
 
         MazeGrid maze = new MazeGrid(width, height);
         for (int y = 0; y < height; y++) {
@@ -192,6 +239,9 @@ public class CreativeMazeGenerator implements MazeGenerator {
         final Template t;
         final Random rnd;
         final char[][] g;
+        List<String> stageNames;   // non-null only when recording snapshots
+        List<char[][]> stageGrids;
+        int carveSteps, frameStep;
 
         // world <-> grid mapping: worldX = (cellX - ox) / scale
         double ox, oy, scale;
@@ -227,6 +277,32 @@ public class CreativeMazeGenerator implements MazeGenerator {
             maxDoorsPerPair = new int[]{0, 3, 2, 1}[difficulty];
         }
 
+        void snap(String name) {
+            if (stageGrids == null) return;
+            char[][] copy = new char[H][];
+            for (int y = 0; y < H; y++) copy[y] = g[y].clone();
+            stageNames.add(name);
+            stageGrids.add(copy);
+        }
+
+        /** Snapshot of the picture alone: rock lines and solid parts on an empty field. */
+        void snapTemplate() {
+            if (stageGrids == null) return;
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < W; x++) {
+                    g[y][x] = (x == 0 || y == 0 || x == W - 1 || y == H - 1) ? '#' : '.';
+                }
+            }
+            for (int id = 0; id < N; id++) {
+                if (kind[id] != K_BAND && kind[id] != K_SOLID) continue;
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) g[cy(id) + dy][cx(id) + dx] = '#';
+                }
+            }
+            snap("1 Template drawn");
+            frameStep = Math.max(1, N / 30);
+        }
+
         int rx(int id) { return id % RW; }
         int ry(int id) { return id / RW; }
         int cx(int id) { return 2 * rx(id) + 1; }
@@ -237,11 +313,15 @@ public class CreativeMazeGenerator implements MazeGenerator {
         char[][] build() {
             fitTemplate();
             classifyRooms();
+            snapTemplate();
             buildRegions();
             carveRegions();
+            snap("2 Every region carved");
             connectRegions();
+            snap("3 Regions joined by tree gates");
             addLoops();
             decorate();
+            snap("4 Tree loops and decoration");
             int treasure = placeTreasure();
             placePortals(treasure);
             placeStartAndVerify(treasure);
@@ -456,6 +536,7 @@ public class CreativeMazeGenerator implements MazeGenerator {
                     }
                     int next = options[rnd.nextInt(k)];
                     openBetween(cur, next, '.');
+                    if (stageGrids != null && ++carveSteps % frameStep == 0) snap("2 Carving regions");
                     visited[next] = true;
                     active[n++] = next;
                 }
@@ -725,8 +806,8 @@ public class CreativeMazeGenerator implements MazeGenerator {
             for (int id = 0; id < N; id++) if (kind[id] != K_SOLID) rooms++;
             if (rooms < 40) return;
             int budget = Math.min(26, 1 + rooms / 150);
-            int traps = diff == 1 ? 0 : (diff == 2 ? (budget >= 3 ? 1 : 0) : Math.min(5, budget / 2));
-            int helpful = budget - traps;
+            int detours = diff == 1 ? 0 : (diff == 2 ? (budget >= 3 ? 1 : 0) : Math.min(5, budget / 2));
+            int helpful = budget - detours;
 
             boolean[] used = new boolean[N];
             used[treasure] = true;
@@ -770,8 +851,9 @@ public class CreativeMazeGenerator implements MazeGenerator {
                 letter++;
                 helpful--;
             }
-            // trap portals: dead end inside the object -> somewhere outside
-            for (int i = 0; i < traps && letter <= 'z'; i++) {
+            // detour portals: dead end inside the object -> back outside (never a dead trap:
+            // the outside is connected to everything, see noPlaceToGetStuck)
+            for (int i = 0; i < detours && letter <= 'z'; i++) {
                 int ent = -1, exit = -1;
                 while (!inLeaves.isEmpty() && ent < 0) {
                     int c = inLeaves.remove(inLeaves.size() - 1);
@@ -813,17 +895,104 @@ public class CreativeMazeGenerator implements MazeGenerator {
             if (start < 0) throw new IllegalStateException("Maze too small to place a start.");
             g[cy(start)][cx(start)] = '*';
 
-            if (!solvable(cx(start), cy(start))) {
+            if (!solvable(cx(start), cy(start)) || !noPlaceToGetStuck(cx(start), cy(start))) {
                 // Should never happen; remove portal entrances as a last resort.
                 for (char[] row : g) {
                     for (int x = 0; x < row.length; x++) {
                         if (row[x] >= 'a' && row[x] <= 'z') row[x] = '.';
                     }
                 }
-                if (!solvable(cx(start), cy(start))) {
+                if (!solvable(cx(start), cy(start)) || !noPlaceToGetStuck(cx(start), cy(start))) {
                     throw new IllegalStateException("Generated maze is not solvable.");
                 }
             }
+            snap("5 Treasure, portals and start");
+        }
+
+        static boolean standable(char c) {
+            return c != '#' && !(c >= 'a' && c <= 'z');   // you never stand on an entrance
+        }
+
+        /**
+         * True if every cell the player can reach from the start can still reach the
+         * treasure. Backward BFS from the treasure over the one-way move graph marks
+         * the cells that can finish; forward BFS from the start must stay inside them.
+         */
+        boolean noPlaceToGetStuck(int sx, int sy) {
+            List<List<Integer>> entrances = new ArrayList<>();
+            for (int i = 0; i < 26; i++) entrances.add(new ArrayList<>());
+            int treasure = -1;
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < W; x++) {
+                    char c = g[y][x];
+                    if (c >= 'a' && c <= 'z') entrances.get(c - 'a').add(y * W + x);
+                    if (c == '$') treasure = y * W + x;
+                }
+            }
+            int[] dx = {1, -1, 0, 0}, dy = {0, 0, 1, -1};
+            boolean[] canFinish = new boolean[W * H];
+            ArrayDeque<Integer> q = new ArrayDeque<>();
+            canFinish[treasure] = true;
+            q.add(treasure);
+            while (!q.isEmpty()) {
+                int v = q.poll();
+                int vx = v % W, vy = v / W;
+                // walking: any standable neighbour u can step into v
+                for (int k = 0; k < 4; k++) {
+                    int ux = vx + dx[k], uy = vy + dy[k];
+                    if (ux < 0 || uy < 0 || ux >= W || uy >= H) continue;
+                    int u = uy * W + ux;
+                    if (!canFinish[u] && standable(g[uy][ux])) {
+                        canFinish[u] = true;
+                        q.add(u);
+                    }
+                }
+                // teleporting: if v is exit 'X', anyone next to an entrance 'x' lands here
+                char c = g[vy][vx];
+                if (c >= 'A' && c <= 'Z') {
+                    for (int e : entrances.get(c - 'A')) {
+                        for (int k = 0; k < 4; k++) {
+                            int ux = e % W + dx[k], uy = e / W + dy[k];
+                            if (ux < 0 || uy < 0 || ux >= W || uy >= H) continue;
+                            int u = uy * W + ux;
+                            if (!canFinish[u] && standable(g[uy][ux])) {
+                                canFinish[u] = true;
+                                q.add(u);
+                            }
+                        }
+                    }
+                }
+            }
+            // forward: everything reachable from the start must be able to finish
+            int[] exitPos = new int[26];
+            java.util.Arrays.fill(exitPos, -1);
+            for (int y = 0; y < H; y++) {
+                for (int x = 0; x < W; x++) {
+                    char c = g[y][x];
+                    if (c >= 'A' && c <= 'Z') exitPos[c - 'A'] = y * W + x;
+                }
+            }
+            boolean[] seen = new boolean[W * H];
+            seen[sy * W + sx] = true;
+            q.add(sy * W + sx);
+            while (!q.isEmpty()) {
+                int p = q.poll();
+                if (!canFinish[p]) return false;
+                if (p == treasure) continue;
+                int x = p % W, y = p / W;
+                for (int k = 0; k < 4; k++) {
+                    int nx = x + dx[k], ny = y + dy[k];
+                    if (nx < 0 || ny < 0 || nx >= W || ny >= H || g[ny][nx] == '#') continue;
+                    int dest = ny * W + nx;
+                    char c = g[ny][nx];
+                    if (c >= 'a' && c <= 'z') dest = exitPos[c - 'a'];
+                    if (dest >= 0 && !seen[dest]) {
+                        seen[dest] = true;
+                        q.add(dest);
+                    }
+                }
+            }
+            return true;
         }
 
         int pickStart(int[] dist, boolean outsideOnly) {
